@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from comfy_api.latest import io
 
@@ -51,6 +51,7 @@ from . import (
     snapshot,
 )
 from .catalog import FORMAT_GGUF, FORMAT_TRANSFORMERS
+from . import refmod_stack as stacks
 from .constants import (
     DEFAULT_OUTPUT_LANGUAGE,
     MERGE_AUTO,
@@ -68,6 +69,7 @@ from .nodes import (
     BYPASS_TOOLTIP,
     CATEGORY,
     DEFAULT_OPTIONS,
+    INSTRUCTIONS_TOOLTIP,
     LOCAL_PREFIX,
     LORA_LANGUAGE_TOOLTIP,
     cpu_settings,
@@ -86,6 +88,7 @@ from .nodes import (
     _valid,
     _verify_base_model,
     _warn_off_base,
+    slot_instructions,
 )
 from .progress import NodeProgress, announce, refuse
 from .prompt_template_omni import (
@@ -168,6 +171,7 @@ class Reference:
     sound: bool = False
     clip: str = ""
     refmod: object = None
+    instruction: str = ""
 
     @property
     def handed(self):
@@ -220,13 +224,7 @@ def arrange(supplied: dict | None, raw_layout: str) -> tuple[list[Reference], in
     order, off, _roles = layout_of(raw_layout)
     heard = sounding(raw_layout)
 
-    def slot_number(name: str) -> int:
-        tail = name.rsplit("_", 1)[-1]
-        return int(tail) if tail.isdigit() else 0
-
-    named = [name for name in order if name in connected]
-    known = set(named)
-    named += sorted((n for n in connected if n not in known), key=slot_number)
+    named = stacks.ordered_slots(connected, order)
 
     found = []
     for name in named:
@@ -239,6 +237,14 @@ def arrange(supplied: dict | None, raw_layout: str) -> tuple[list[Reference], in
         kind = kind_of(value)
         found.append(Reference(name, kind, value, kind == "video" and name in heard))
     return found, len(connected) - len(found)
+
+
+def with_instructions(references: list[Reference], raw: str) -> list[Reference]:
+    instructions = slot_instructions(raw)
+    return [
+        replace(item, instruction=instructions[item.slot].text) if item.slot in instructions else item
+        for item in references
+    ]
 
 
 def refuse_unseen(references: list[Reference], node_id=None) -> None:
@@ -355,6 +361,7 @@ _MODEL_MAP: dict[str, BaseChoice] = {}
 
 def _build_model_map() -> dict[str, BaseChoice]:
     """The Omni base models, in both shapes the adapter is published for."""
+    global _MODEL_MAP
     mapping: dict[str, BaseChoice] = {}
     held = []
     try:
@@ -390,13 +397,12 @@ def _build_model_map() -> dict[str, BaseChoice]:
     except Exception:
         log.warning("[minimax_h3_rewriter.writer_omni] gguf scan failed", exc_info=True)
 
-    _MODEL_MAP.clear()
-    _MODEL_MAP.update(mapping)
+    _MODEL_MAP = mapping
     return mapping
 
 
-def model_choices() -> list[str]:
-    choices = _shown(_build_model_map())
+def model_choices(mapping=None) -> list[str]:
+    choices = _shown(_build_model_map() if mapping is None else mapping)
     return _announce(choices or ["(no Qwen2.5-Omni base found -- see the model list)"])
 
 
@@ -495,7 +501,8 @@ def _with_transformers(
         merge_lora=settings.get("merge_lora", MERGE_AUTO),
         images=images or None,
         messages=build_messages(
-            prompt, task, resolution, duration, tuple(r.kind for r in references), language
+            prompt, task, resolution, duration, tuple(r.kind for r in references),
+            tuple(r.instruction for r in references), language,
         ),
         seed=int(seed),
         greedy=greedy,
@@ -717,7 +724,8 @@ def rewrite_omni(
         )
 
     messages = build_messages(
-        prompt, wanted, resolution, float(duration), tuple(r.kind for r in references), language
+        prompt, wanted, resolution, float(duration), tuple(r.kind for r in references),
+        tuple(r.instruction for r in references), language,
     )
 
     if references:
@@ -932,8 +940,9 @@ class MiniMaxH3PromptWriterOmni(io.ComfyNode):
                     optional=True,
                     tooltip=library.PICK_TOOLTIP,
                 ),
-                # Last, like every widget added after a node shipped: ComfyUI
-                # restores saved values by position.
+                # Ahead of reference_instructions, which upstream added in 0.38:
+                # ComfyUI restores saved values by position, and this is where
+                # workflows saved on this fork hold the language.
                 io.Combo.Input(
                     "output_language",
                     options=list(OUTPUT_LANGUAGE_NAMES),
@@ -941,6 +950,8 @@ class MiniMaxH3PromptWriterOmni(io.ComfyNode):
                     optional=True,
                     tooltip=LORA_LANGUAGE_TOOLTIP,
                 ),
+                io.String.Input("reference_instructions", default="{}", optional=True, tooltip=INSTRUCTIONS_TOOLTIP),
+                stacks.input_socket(),
             ],
             outputs=[
                 io.String.Output(display_name="rewritten_prompt"),
@@ -970,6 +981,10 @@ class MiniMaxH3PromptWriterOmni(io.ComfyNode):
         return valid_model(model)
 
     @classmethod
+    def check_lazy_status(cls, task, reference_layout="{}", **inputs):
+        return stacks.lazy_inputs(inputs, normalize_task(task) == REF_TASK, reference_layout)
+
+    @classmethod
     def execute(
         cls,
         task,
@@ -990,12 +1005,19 @@ class MiniMaxH3PromptWriterOmni(io.ComfyNode):
         repeat_last=False,
         library_pick="",
         output_language=DEFAULT_OUTPUT_LANGUAGE,
+        reference_instructions="{}",
+        refmod_stack=None,
     ) -> io.NodeOutput:
         given = dict(locals())
         progress = NodeProgress(cls.hidden.unique_id)
         empty = ("",) * len(ALL_FIELDS)
 
-        connected, switched_off = arrange(references, reference_layout)
+        wanted = normalize_task(task)
+        supplied = stacks.expand(references, refmod_stack, reference_layout, wanted == REF_TASK)
+        connected, switched_off = arrange(supplied, reference_layout)
+        connected = with_instructions(connected, reference_instructions)
+        stacks.check_limits(((item.slot, LABEL_PREFIX[item.kind]) for item in connected), cls.hidden.unique_id)
+        given["refmod_stack"] = stacks.id_signature(supplied)
         previews.announce(
             cls.hidden.unique_id,
             ((name, refmods.seen(value)) for name, value in (references or {}).items()),
@@ -1036,7 +1058,6 @@ class MiniMaxH3PromptWriterOmni(io.ComfyNode):
         if options:
             settings.update(options)
 
-        wanted = normalize_task(task)
         if switched_off:
             log.info(
                 "[minimax_h3_rewriter.writer_omni] %d reference(s) switched off on the strip",
