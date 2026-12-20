@@ -52,6 +52,15 @@ DEFAULT_EFFORT = re.compile(
 #: makes it answer straight away.
 INKLING_ANSWER = "<|message_model|><|content_text|>"
 
+#: Muse Glimmer 1.5 has no off switch. Its turns are addressed ("assistant
+#: to=self" is the reasoning) and the generation prompt stops before the
+#: address, so the model writes to itself first. Addressing the turn to the user
+#: skips that, but at the default xhigh it then only echoes the request; low is
+#: the template's smallest setting and gives a real answer.
+ADDRESSED_TURN = "<|start|>assistant to="
+ADDRESSED_EFFORT = re.compile(r"(reasoning_effort\s*\|\s*default\(\s*')xhigh(')")
+ADDRESSED_ANSWER = " to=user<|message|>"
+
 
 class TemplateError(RuntimeError):
     pass
@@ -126,6 +135,9 @@ def render(
     if not enable_thinking:
         template, effort = DEFAULT_EFFORT.subn(r"\g<1>0", template)
         answer = INKLING_ANSWER if effort and add_generation_prompt else ""
+        if ADDRESSED_TURN in template:
+            template, effort = ADDRESSED_EFFORT.subn(r"\g<1>low\g<2>", template)
+            answer = ADDRESSED_ANSWER if effort and add_generation_prompt else ""
         template, forced = FORCED_THINKING.subn("", template)
         if forced:
             log.debug(
