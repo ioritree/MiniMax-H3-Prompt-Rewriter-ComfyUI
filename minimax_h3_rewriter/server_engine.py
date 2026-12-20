@@ -37,12 +37,13 @@ import json
 import logging
 import os
 import socket
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.request
 
-from . import devices, llama_flags, runner
+from . import chat_template, devices, gguf_meta, llama_flags, runner
 
 log = logging.getLogger(__name__)
 
@@ -381,6 +382,28 @@ def _delta(raw: bytes) -> str:
     return (choices[0].get("delta") or {}).get("content") or ""
 
 
+def _quiet_template(binary: str, model_path: str) -> str:
+    """A file with the model's template addressed to the user, or "" when it needs none.
+
+    ``--reasoning off`` only sets enable_thinking, which Muse Glimmer's template
+    never reads. The server then has to leave the answer unparsed: its parser
+    expects the address the prompt has already written.
+    """
+    if "--skip-chat-parsing" not in llama_flags.supported(binary):
+        return ""
+    try:
+        template = gguf_meta.keys(model_path, (chat_template.TEMPLATE_KEY,)).get(chat_template.TEMPLATE_KEY)
+    except (OSError, ValueError):
+        return ""
+    quiet = chat_template.addressed_to_user(template or "")
+    if not quiet:
+        return ""
+    handle, path = tempfile.mkstemp(prefix="minimax_h3_", suffix=".jinja")
+    with os.fdopen(handle, "w", encoding="utf-8", newline="\n") as file:
+        file.write(quiet)
+    return path
+
+
 def open_server(
     binary: str,
     model_path: str,
@@ -406,13 +429,12 @@ def open_server(
         log.info("[minimax_h3_rewriter.server_engine] no free port (%s)", error)
         return None
 
-    server = Server(
-        binary,
-        build_command(binary, model_path, mmproj_path, port, gpu_layers, n_ctx,
-                      device, adapter_path, thinking),
-        port,
-        n_ctx,
-    )
+    command = build_command(binary, model_path, mmproj_path, port, gpu_layers, n_ctx,
+                            device, adapter_path, thinking)
+    template = _quiet_template(binary, model_path) if thinking == llama_flags.OFF else ""
+    if template:
+        command += ["--chat-template-file", template, "--skip-chat-parsing"]
+    server = Server(binary, command, port, n_ctx)
     try:
         server.start(on_wait=on_wait)
     except ServerUnavailable as error:
@@ -425,6 +447,9 @@ def open_server(
     except BaseException:
         server.close()
         raise
+    finally:
+        if template:
+            os.unlink(template)
     log.info(
         "[minimax_h3_rewriter.server_engine] %s ready on port %d",
         os.path.basename(model_path), server.port,

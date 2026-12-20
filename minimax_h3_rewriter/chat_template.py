@@ -59,11 +59,20 @@ INKLING_ANSWER = "<|message_model|><|content_text|>"
 #: the template's smallest setting and gives a real answer.
 ADDRESSED_TURN = "<|start|>assistant to="
 ADDRESSED_EFFORT = re.compile(r"(reasoning_effort\s*\|\s*default\(\s*')xhigh(')")
-ADDRESSED_ANSWER = " to=user<|message|>"
+UNADDRESSED_PROMPT = "'<|start|>assistant'"
+USER_PROMPT = "'<|start|>assistant to=user<|message|>'"
 
 
 class TemplateError(RuntimeError):
     pass
+
+
+def addressed_to_user(template: str) -> str:
+    """The template with its answer turn opened for the user, or "" if its turns carry no address."""
+    if ADDRESSED_TURN not in template or UNADDRESSED_PROMPT not in template:
+        return ""
+    template = ADDRESSED_EFFORT.sub(r"\g<1>low\g<2>", template)
+    return template.replace(UNADDRESSED_PROMPT, USER_PROMPT)
 
 
 def _environment():
@@ -135,9 +144,7 @@ def render(
     if not enable_thinking:
         template, effort = DEFAULT_EFFORT.subn(r"\g<1>0", template)
         answer = INKLING_ANSWER if effort and add_generation_prompt else ""
-        if ADDRESSED_TURN in template:
-            template, effort = ADDRESSED_EFFORT.subn(r"\g<1>low\g<2>", template)
-            answer = ADDRESSED_ANSWER if effort and add_generation_prompt else ""
+        template = addressed_to_user(template) or template
         template, forced = FORCED_THINKING.subn("", template)
         if forced:
             log.debug(
